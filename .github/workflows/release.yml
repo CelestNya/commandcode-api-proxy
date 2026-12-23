@@ -13,8 +13,10 @@ name: Release
 # split), so a style/script edit is picked up by a reload without a rebuild.
 #
 # Linux artifacts (see docs/LINUX-PORT-PLAN.md §5 T3.x):
-#   - .deb x2: commandcode-proxy (+ systemd unit, webui, env) and
-#     commandcode-proxy-tray (depends on the proxy)
+#   - .deb x2: commandcode-proxy_<ver>-1_amd64.deb (+ systemd unit, webui, env)
+#     and commandcode-proxy-tray_<ver>-1_amd64.deb (depends on the proxy)
+#   - Linux tarball: commandcode-proxy-<ver>-linux-x86_64.tar.gz (no `v` in the
+#     asset name, matching what existing Releases publish and AUR fetches)
 #   - AppImage: commandcode-proxy-<ver>-x86_64.AppImage
 #   - AUR source tarball + rendered PKGBUILD + .SRCINFO for
 #     commandcode-proxy-bin (precompiled)
@@ -43,42 +45,24 @@ jobs:
         run: cargo test --locked
       - name: Build both binaries
         run: cargo build --release --locked
-      - name: Stage the runnable package
-        shell: pwsh
-        run: |
-          $ver = (Select-String -Path Cargo.toml -Pattern '^version = "([^"]+)"').Matches.Groups[1].Value
-          New-Item -ItemType Directory -Force pkg/service | Out-Null
-          Copy-Item target/release/CCProxyTray.exe pkg/
-          Copy-Item target/release/ccproxy.exe pkg/service/
-          Set-Content -Path pkg/package.json -Value ('{"version":"' + $ver + '"}') -Encoding utf8
-          # The two extra pieces build-rust.cmd stages, so a downloaded
-          # release behaves like a local build: the proxy serves the panel
-          # from the webui/ folder on disk (single source of truth), and the
-          # config beside the exe is where the egress policy is set. Keep
-          # this list in step with build-rust.cmd.
-          Copy-Item crates/ccproxy/webui pkg/service/webui -Recurse
-          # Written through WriteAllText rather than Set-Content: `-Encoding
-          # utf8` means "with a BOM" on Windows PowerShell, and the parser
-          # rejects a BOM, which would silently discard the whole file.
-          $cfg = @('{', '  "proxy": "default",', '  "noProxy": "localhost,127.0.0.1"', '}') -join "`n"
-          [System.IO.File]::WriteAllText("$PWD/pkg/service/ccproxy.json", $cfg)
-          Write-Output "staged version $ver"
-      - name: Zip the package
-        shell: pwsh
-        run: |
-          $ver = (Select-String -Path Cargo.toml -Pattern '^version = "([^"]+)"').Matches.Groups[1].Value
-          # Not Compress-Archive: its entry-name separator follows the
-          # PowerShell version (5.1 '\' vs 7.x '/'), and clients at 0.7.7/0.7.8
-          # refuse a backslash name outright — a package built by 5.1 would be
-          # uninstallable by them. zip-package.ps1 normalises to '/' explicitly,
-          # so the artifact has the same shape on any runner.
-          ./packaging/windows/zip-package.ps1 -Source pkg -Destination ("commandcode-proxy-v" + $ver + "-windows-x86_64.zip")
-          Write-Output "packaged commandcode-proxy-v$ver-windows-x86_64.zip"
+      - name: Stage and zip the runnable package
+        # `cargo xtask dist` is the single Windows packaging entry point: it
+        # reads packaging/layout.toml, stages windows-portable (tray at root,
+        # proxy in service/, WebUI tree, generated package.json and default
+        # config), writes a deterministic ZIP, SHA256SUMS and a JSON manifest,
+        # and re-reads the ZIP with ccproxy::archive::read to prove the updater
+        # can open it. --skip-build because the binaries were just built above.
+        run: cargo xtask dist --platform windows --skip-build
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
           name: windows
-          path: commandcode-proxy-v*.zip
+          # Final ZIP plus its per-artifact manifest and SHA256SUMS. dist/stage/
+          # is an intermediate tree and must never be uploaded.
+          path: |
+            dist/commandcode-proxy-v*-windows-x86_64.zip
+            dist/commandcode-proxy-v*-windows-x86_64.zip.manifest.json
+            dist/commandcode-proxy-v*-windows-x86_64.zip.SHA256SUMS
           if-no-files-found: error
 
   linux:
@@ -98,46 +82,194 @@ jobs:
         run: cargo test --locked
       - name: Build release binaries
         run: cargo build --release --locked
-      - name: Install cargo-deb
-        run: cargo install cargo-deb --locked
+      - name: Stage tarball, deb roots and AppDir via xtask
+        # `cargo xtask dist --platform linux` reads packaging/layout.toml and
+        # produces: linux-portable tar.gz + manifest + SHA256SUMS, deb-proxy
+        # and deb-tray roots under dist/deb/<pkg>/ (with DEBIAN/control and
+        # maintainer scripts), and an AppDir under dist/appimage/AppDir/.
+        run: cargo xtask dist --platform linux --skip-build
+      - name: Compute proxy Depends via dpkg-shlibdeps
+        # cargo-deb is gone; dpkg-shlibdeps walks the proxy binary's NEEDED
+        # entries and emits the runtime library deps. It requires a debian/control
+        # in cwd, so we build a minimal one in a temp dir, cd there, and run it
+        # with stderr visible (the previous `2>/dev/null` hid real failures).
+        # The result is spliced into the staged DEBIAN/control (tray already
+        # declares the same-version proxy dependency statically).
+        #
+        # Version comes from the workspace Cargo.toml (the single source), not
+        # from github.ref_name — a dry-run on a feature branch would otherwise
+        # produce `commandcode-proxy_feat/multidist-1_amd64.deb`.
+        run: |
+          set -euo pipefail
+          VER="$(grep -m1 '^version = ' Cargo.toml | cut -d'"' -f2)"
+          echo "workspace version: $VER"
+          # Semver shape: MAJOR.MINOR.PATCH, optional -rcN / -betaN pre-release.
+          echo "$VER" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9.]+)?$' \
+            || { echo "error: workspace version '$VER' is not semver" >&2; exit 1; }
+          DEB=dist/deb/commandcode-proxy
+          TMP="$(mktemp -d)"
+          mkdir -p "$TMP/debian"
+          cat > "$TMP/debian/control" <<EOF
+          Source: commandcode-proxy
+          Package: commandcode-proxy
+          Architecture: amd64
+          Description: dpkg-shlibdeps probe
+          EOF
+          # Note: dpkg-shlibdeps prints "binaries to analyze should already be
+          # installed in their package's directory" as an informational warning
+          # when invoked against an unpacked tree; it does not affect the
+          # shlibs:Depends line we splice in.
+          DEPS_RAW="$(cd "$TMP" && dpkg-shlibdeps -O -e "$GITHUB_WORKSPACE/$DEB/usr/bin/commandcode-proxy")"
+          # The shlibs output must be exactly one "shlibs:Depends=..." line.
+          DEP_LINES="$(printf '%s\n' "$DEPS_RAW" | grep -c '^shlibs:Depends=' || true)"
+          test "$DEP_LINES" = "1" || { echo "expected 1 shlibs:Depends line, got $DEP_LINES" >&2; printf '%s\n' "$DEPS_RAW" >&2; exit 1; }
+          DEPS="$(printf '%s\n' "$DEPS_RAW" | sed -n 's/^shlibs:Depends=//p')"
+          test -n "$DEPS"
+          awk -v d="Depends: $DEPS" '/^Description:/ && !done { print d; done=1 } { print }' \
+            "$DEB/DEBIAN/control" > "$DEB/DEBIAN/control.new"
+          mv "$DEB/DEBIAN/control.new" "$DEB/DEBIAN/control"
+          cat "$DEB/DEBIAN/control"
+          rm -rf "$TMP"
       - name: Build .deb packages
-        # cargo-deb resolves built assets against the workspace root but
-        # static assets/maintainer-scripts against each crate dir, rejecting
-        # `..` segments — so stage everything under pkg/ first.
+        # Filenames are canonicalized by `cargo xtask dist --platform linux` and
+        # written to dist/deb-names.txt (one per line). We consume that file
+        # rather than re-deriving the names here; the assertion below guarantees
+        # the workflow's expected shape matches what xtask emitted.
         run: |
-          mkdir -p crates/ccproxy/pkg/systemd crates/ccproxy/pkg/scripts
-          cp packaging/systemd/commandcode-proxy.service crates/ccproxy/pkg/systemd/
-          cp packaging/deb/env.example crates/ccproxy/pkg/
-          cp packaging/deb/scripts/preinst packaging/deb/scripts/postinst \
-             packaging/deb/scripts/prerm packaging/deb/scripts/postrm crates/ccproxy/pkg/scripts/
-          mkdir -p crates/ccproxy-tray/pkg
-          cp packaging/desktop/commandcode-proxy-tray.desktop crates/ccproxy-tray/pkg/
-          cp packaging/icons/commandcode-proxy.svg crates/ccproxy-tray/pkg/
-          # cargo-deb takes a single -p; one package per crate.
-          cargo deb -p ccproxy
-          cargo deb -p ccproxy-tray
+          set -euo pipefail
+          VER="$(grep -m1 '^version = ' Cargo.toml | cut -d'"' -f2)"
+          echo "$VER" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9.]+)?$' \
+            || { echo "error: workspace version '$VER' is not semver" >&2; exit 1; }
+          test -f dist/deb-names.txt || { echo "dist/deb-names.txt missing — run xtask dist first" >&2; exit 1; }
+          # Expected filenames derived from the workspace version.
+          EXPECT_PROXY="commandcode-proxy_${VER}-1_amd64.deb"
+          EXPECT_TRAY="commandcode-proxy-tray_${VER}-1_amd64.deb"
+          GOT_PROXY="$(sed -n '1p' dist/deb-names.txt)"
+          GOT_TRAY="$(sed -n '2p' dist/deb-names.txt)"
+          test "$GOT_PROXY" = "$EXPECT_PROXY" || { echo "expected $EXPECT_PROXY, xtask reported $GOT_PROXY" >&2; exit 1; }
+          test "$GOT_TRAY" = "$EXPECT_TRAY" || { echo "expected $EXPECT_TRAY, xtask reported $GOT_TRAY" >&2; exit 1; }
+          for pair in "commandcode-proxy:$GOT_PROXY" "commandcode-proxy-tray:$GOT_TRAY"; do
+            pkg="${pair%%:*}"
+            out="dist/${pair#*:}"
+            dpkg-deb --build "dist/deb/$pkg" "$out"
+
+            # Field assertions: use `dpkg-deb --field` to read the value directly
+            # (no regex, no pipe). `--info` emits indented lines that a "^Package:"
+            # grep would miss, and `grep -q` on a pipe under pipefail turns
+            # SIGPIPE (141) into a non-zero exit.
+            expect_field() {
+              got="$(dpkg-deb --field "$out" "$1")"
+              want="$2"
+              if [ "$got" != "$want" ]; then
+                echo "error: $out field $1: got='$got' expected='$want'" >&2
+                exit 1
+              fi
+            }
+            expect_field Package "$pkg"
+            expect_field Version "${VER}-1"
+            expect_field Architecture "amd64"
+            if [ "$pkg" = "commandcode-proxy-tray" ]; then
+              expect_field Depends "commandcode-proxy (= ${VER}-1)"
+            fi
+
+            # File-list assertions: dump --contents to a temp file first so grep
+            # reads the whole file (no SIGPIPE under pipefail). Then grep -c
+            # against the anchor paths.
+            contents="$(mktemp)"
+            dpkg-deb --contents "$out" > "$contents"
+            expect_file_in_contents() {
+              needle="$1"
+              count="$(grep -c -F "$needle" "$contents" || true)"
+              if [ "$count" != "1" ]; then
+                echo "error: $out expected exactly 1 match for '$needle', got $count" >&2
+                echo "--- contents ---" >&2
+                cat "$contents" >&2
+                exit 1
+              fi
+            }
+            case "$pkg" in
+              commandcode-proxy)
+                expect_file_in_contents "./usr/bin/commandcode-proxy"
+                expect_file_in_contents "./lib/systemd/system/commandcode-proxy.service"
+                expect_file_in_contents "./etc/commandcode-proxy/env.example"
+                ;;
+              commandcode-proxy-tray)
+                expect_file_in_contents "./usr/bin/commandcode-proxy-tray"
+                expect_file_in_contents "./usr/share/applications/commandcode-proxy-tray.desktop"
+                ;;
+            esac
+            rm -f "$contents"
+            echo "built $out"
+          done
+      - name: Syntax-check maintainer scripts and systemd unit
+        # bash -n on maintainer scripts, then `systemd-analyze verify` on the
+        # unit. ubuntu-22.04 ships systemd 249, where `--root` is only supported
+        # for cat-config (not verify), so we cannot sandbox resolution against
+        # a temp root. Instead: install the staged binary to /usr/bin where
+        # ExecStart points, run verify, then remove it via a trap.
+        #
+        # verify still scans the runner's own units and may emit warnings about
+        # them (e.g. snapd.service uses RestartMode, unknown to systemd 249).
+        # We filter the output for lines prefixed with our unit name
+        # (`commandcode-proxy.service:`); only those fail the step. Host noise
+        # is noted in a comment and allowed through.
+        run: |
+          set -euo pipefail
+          for s in preinst postinst prerm postrm; do
+            bash -n "dist/deb/commandcode-proxy/DEBIAN/$s"
+          done
+          if command -v systemd-analyze >/dev/null 2>&1; then
+            sudo install -D -m755 dist/deb/commandcode-proxy/usr/bin/commandcode-proxy \
+              /usr/bin/commandcode-proxy
+            trap 'sudo rm -f /usr/bin/commandcode-proxy' EXIT
+            echo "--- systemd-analyze verify ---"
+            OUT="$(systemd-analyze verify \
+              dist/deb/commandcode-proxy/lib/systemd/system/commandcode-proxy.service 2>&1 || true)"
+            printf '%s\n' "$OUT"
+            # Anything about OUR unit is a real failure. Host-unit warnings
+            # (netplan, snapd, etc.) are ignored by design.
+            if printf '%s\n' "$OUT" | grep -E '^commandcode-proxy\.service:'; then
+              echo "error: systemd-analyze flagged our unit" >&2
+              exit 1
+            fi
+            echo "--- verify OK (host unit warnings ignored) ---"
+          else
+            echo "systemd-analyze unavailable; skipping (container has no systemd)"
+          fi
       - name: Build AppImage
-        run: |
-          VER=$(grep -m1 '^version = ' Cargo.toml | cut -d'"' -f2)
-          bash packaging/appimage/build-appimage.sh "$VER" "$GITHUB_WORKSPACE"
-      - name: Build AUR source tarball + render/verify PKGBUILD
+        # AppDir was staged by xtask; this script only adds appimagetool and
+        # packages it. No per-file binary/webui copies happen here.
+        run: bash packaging/appimage/build-appimage.sh "$(grep -m1 '^version = ' Cargo.toml | cut -d'"' -f2)" "$GITHUB_WORKSPACE"
+      - name: Render PKGBUILD and verify AUR
         run: |
           VER=$(grep -m1 '^version = ' Cargo.toml | cut -d'"' -f2)
           bash packaging/aur/build-tarball.sh "$VER" "$GITHUB_WORKSPACE"
+          # verify-aur.sh runs makepkg in an archlinux container and emits both
+          # .SRCINFO and a non-dot SRCINFO copy inside the container (the host
+          # runner cannot create files in packaging-out afterwards: the container
+          # chowns /out to builder).
           bash packaging/aur/verify-aur.sh "$VER" "$GITHUB_WORKSPACE"
       - name: Upload artifacts
         uses: actions/upload-artifact@v4
         with:
           name: linux
-          # only the real deliverables: pkg/ and *.pkg.tar.zst are makepkg
-          # intermediates owned by the container builder (640/700 perms the
-          # runner cannot read for zip creation)
+          # Only final deliverables: tar.gz, two .deb, AppImage, PKGBUILD,
+          # SRCINFO (non-dot copy). Never dist/deb roots, AppDir, stage/ or
+          # pkg/ intermediates. Linux tarball has no `v` in the asset filename
+          # (matches published Releases); debs follow <pkg>_<ver>-1_amd64.deb.
+          # The two debs are listed explicitly: `commandcode-proxy_*` does NOT
+          # match `commandcode-proxy-tray_*` (underscore is not a wildcard for
+          # the trailing `-tray` segment).
           path: |
-            target/debian/*.deb
+            dist/commandcode-proxy-*-linux-x86_64.tar.gz
+            dist/commandcode-proxy-*-linux-x86_64.tar.gz.manifest.json
+            dist/commandcode-proxy-*-linux-x86_64.tar.gz.SHA256SUMS
+            dist/commandcode-proxy_*_amd64.deb
+            dist/commandcode-proxy-tray_*_amd64.deb
             packaging-out/commandcode-proxy-*.AppImage
-            packaging-out/commandcode-proxy-*-linux-x86_64.tar.gz
             packaging-out/PKGBUILD
-            packaging-out/.SRCINFO
+            packaging-out/SRCINFO
+          include-hidden-files: true
           if-no-files-found: error
 
   publish:
@@ -160,8 +292,13 @@ jobs:
           make_latest: true
           files: |
             dist/windows/commandcode-proxy-v*.zip
-            dist/linux/target/debian/*.deb
+            dist/windows/commandcode-proxy-v*.zip.manifest.json
+            dist/windows/commandcode-proxy-v*.zip.SHA256SUMS
+            dist/linux/dist/commandcode-proxy-*-linux-x86_64.tar.gz
+            dist/linux/dist/commandcode-proxy-*-linux-x86_64.tar.gz.manifest.json
+            dist/linux/dist/commandcode-proxy-*-linux-x86_64.tar.gz.SHA256SUMS
+            dist/linux/dist/commandcode-proxy_*_amd64.deb
+            dist/linux/dist/commandcode-proxy-tray_*_amd64.deb
             dist/linux/packaging-out/commandcode-proxy-*.AppImage
-            dist/linux/packaging-out/commandcode-proxy-*-linux-x86_64.tar.gz
             dist/linux/packaging-out/PKGBUILD
-            dist/linux/packaging-out/.SRCINFO
+            dist/linux/packaging-out/SRCINFO

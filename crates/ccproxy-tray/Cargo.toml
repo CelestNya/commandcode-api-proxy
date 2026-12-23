@@ -13,29 +13,16 @@ license = "MIT"
 name = "CCProxyTray"
 path = "src/main.rs"
 
-# Debian packaging: separate tray package depending on the proxy package.
-# The binary is renamed to the release name; see LINUX-PORT-PLAN.md §5 T3.1.
-[package.metadata.deb]
-name = "commandcode-proxy-tray"
-maintainer = "CelestNya <celestnya@users.noreply.github.com>"
-copyright = "2026 CelestNya"
-section = "net"
-priority = "optional"
-depends = "commandcode-proxy"
-assets = [
-  ["target/release/CCProxyTray", "usr/bin/commandcode-proxy-tray", "755"],
-  ["pkg/commandcode-proxy-tray.desktop", "usr/share/applications/", "644"],
-  ["pkg/commandcode-proxy.svg", "usr/share/icons/hicolor/scalable/apps/", "644"],
-]
-
 [dependencies]
 ccproxy = { path = "../ccproxy" }
 serde_json = { workspace = true }
 
-[target.'cfg(unix)'.dependencies]
+[target.'cfg(target_os = "linux")'.dependencies]
 # zbus StatusNotifierItem 实现（零 GTK）。blocking feature 提供同步 API，
 # 避免引入 tokio 运行时（ksni readme 亦提示 zbus/tokio 依赖树的已知 panic
 # 场景——本项目无 tokio，直接走 blocking 最干净）。
+# 精确到 Linux：`cfg(unix)` 会把 macOS 等其他 Unix 也拉上 ksni，而本托盘
+# 并未在那些平台验证过。
 ksni = { version = "0.3", features = ["blocking"] }
 
 [target.'cfg(windows)'.dependencies]
@@ -60,7 +47,7 @@ windows-sys = { version = "0.61", features = [
     "Win32_UI_WindowsAndMessaging",
 ] }
 
-[target.'cfg(unix)'.dev-dependencies]
+[target.'cfg(target_os = "linux")'.dev-dependencies]
 # SNI 契约测试（linux/tray.rs 的 sni_contract_tests）：伪造 watcher + 以
 # DBus 客户端身份消费托盘。与 ksni 的 zbus 同版本，共享编译产物。
 zbus = "5"
