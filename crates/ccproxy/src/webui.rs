@@ -2007,74 +2007,37 @@ mod tests {
 
     #[test]
     fn attempts_are_newest_first_and_limited() {
-        let rows: Vec<TestRow> = vec![
-            (
-                "2026-09-10T10:00:00Z",
-                "openai",
-                "gpt-4o",
-                "ok",
-                10,
-                0,
-                0,
-                100,
-                1,
-                0,
-            ),
-            (
-                "2026-09-11T10:00:00Z",
-                "openai",
-                "gpt-4o",
-                "ok",
-                10,
-                0,
-                0,
-                101,
-                1,
-                0,
-            ),
-            (
-                "2026-09-12T10:00:00Z",
-                "openai",
-                "gpt-4o",
-                "ok",
-                10,
-                0,
-                0,
-                102,
-                1,
-                0,
-            ),
-            (
-                "2026-09-13T10:00:00Z",
-                "openai",
-                "gpt-4o",
-                "ok",
-                10,
-                0,
-                0,
-                103,
-                1,
-                0,
-            ),
-            (
-                "2026-09-14T10:00:00Z",
-                "openai",
-                "gpt-4o",
-                "ok",
-                10,
-                0,
-                0,
-                104,
-                1,
-                0,
-            ),
-        ];
+        // Fixture dates are relative to "now": the detail query is bounded by
+        // the 90-day window, so fixed dates stop matching once the clock moves
+        // past them (the same ageing that broke the trend test in October).
+        let now = crate::now_epoch_secs();
+        let stamps: Vec<String> = (0..5)
+            .map(|i| crate::time::iso8601_secs(now - (5 - i) * 86_400))
+            .collect();
+        let rows: Vec<TestRow> = stamps
+            .iter()
+            .enumerate()
+            .map(|(i, ts)| {
+                (
+                    ts.as_str(),
+                    "openai",
+                    "gpt-4o",
+                    "ok",
+                    10,
+                    0,
+                    0,
+                    100 + i as i64,
+                    1,
+                    0,
+                )
+            })
+            .collect();
         let conn = ledger(&rows);
         let a = attempts_json(&conn, &test_from(), &test_to(), 3);
         let arr = a.as_array().unwrap();
         assert_eq!(arr.len(), 3);
-        assert_eq!(arr[0]["ts"], "2026-09-14T10:00:00Z"); // newest first
-        assert_eq!(arr[2]["ts"], "2026-09-12T10:00:00Z");
+        assert_eq!(arr[0]["ts"], stamps[4].as_str()); // newest first
+        assert_eq!(arr[2]["ts"], stamps[2].as_str());
     }
 
     /// The timestamp's *local* calendar day — the same conversion the trend
@@ -2246,9 +2209,14 @@ mod tests {
 
     #[test]
     fn models_aggregate_by_model() {
+        // Relative dates: the aggregate is bounded by the 90-day window.
+        let now = crate::now_epoch_secs();
+        let older = crate::time::iso8601_secs(now - 2 * 86_400);
+        let older_later = crate::time::iso8601_secs(now - 2 * 86_400 + 3_600);
+        let newer = crate::time::iso8601_secs(now - 86_400);
         let conn = ledger(&[
             (
-                "2026-09-15T10:00:00Z",
+                older.as_str(),
                 "openai",
                 "gpt-4o",
                 "ok",
@@ -2260,7 +2228,7 @@ mod tests {
                 0,
             ),
             (
-                "2026-09-15T11:00:00Z",
+                older_later.as_str(),
                 "openai",
                 "gpt-4o",
                 "ok",
@@ -2272,7 +2240,7 @@ mod tests {
                 0,
             ),
             (
-                "2026-09-16T10:00:00Z",
+                newer.as_str(),
                 "anthropic",
                 "claude-3-7",
                 "ok",
@@ -2507,13 +2475,14 @@ mod tests {
     #[test]
     fn attempts_rows_carry_cache_creation_tokens() {
         let conn = ledger(&[]);
+        let ts = crate::time::iso8601_secs(crate::now_epoch_secs() - 3_600);
         conn.execute(
             "insert into billing (ts, reqId, model, wire, stream, attempt, status,
                                   promptTokens, cachedTokens, cacheCreationTokens,
                                   completionTokens, reasoningTokens, durationMs)
-             values ('2026-09-18T10:00:00.000Z', 'req', 'gemini-3.7-flash', 'openai', 1, 1,
+             values (?1, 'req', 'gemini-3.7-flash', 'openai', 1, 1,
                      'ok', 100, 0, 100, 40, null, 900)",
-            [],
+            rusqlite::params![ts],
         )
         .unwrap();
         let a = attempts_json(&conn, &test_from(), &test_to(), 10);
