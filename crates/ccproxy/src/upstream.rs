@@ -835,14 +835,16 @@ pub fn send_to_cc(
         match outcome {
             Ok(Attempt::Streaming(stream)) => {
                 // A response — headers and all — proves the egress carried the
-                // request, so it clears any streak against the proxy.
-                crate::proxy::report_attempt(None);
+                // request, so it clears any streak against the proxy. Direct
+                // routes are ignored by the plan rather than credited to it.
+                crate::proxy::report_attempt(crate::proxy::route_for(&url), None);
                 return Ok(stream);
             }
             Ok(Attempt::Failed(err)) => {
                 // A non-2xx answer is still an answer: the tunnel works and the
-                // upstream spoke. Only the transport classes can condemn a proxy.
-                crate::proxy::report_attempt(err.fault.as_ref());
+                // upstream spoke. Only the transport classes can condemn a proxy,
+                // and only on a route that actually traversed it.
+                crate::proxy::report_attempt(crate::proxy::route_for(&url), err.fault.as_ref());
                 if err.retryable && attempt <= MAX_RETRIES {
                     log::warn(&retry_log_line(
                         &format!("http-{}", err.status_code),
@@ -862,7 +864,7 @@ pub fn send_to_cc(
             Err(err) => {
                 // Reported before the retry decision: a proxy that dies mid-run
                 // should be abandoned on the third failed attempt either way.
-                crate::proxy::report_attempt(err.fault.as_ref());
+                crate::proxy::report_attempt(crate::proxy::route_for(&url), err.fault.as_ref());
                 if err.retryable && attempt <= MAX_RETRIES {
                     // The class is in the line, not just the raw error: an
                     // operator scanning retries wants to see

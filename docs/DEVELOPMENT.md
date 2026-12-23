@@ -65,6 +65,8 @@ behaviour change, not a refactor.
   probe succeeds — the same path recovers a system proxy that was not up yet
   at startup. With the switch off a fallback lasts until the next restart. The
   switch is also on the WebUI settings page; a change takes effect on restart.
+  Only proxied attempts feed that verdict: a failure on a direct-routed host
+  (loopback, `noProxy`, or a `direct` plan) never counts against the proxy.
 
 ### Packaging and rollback
 

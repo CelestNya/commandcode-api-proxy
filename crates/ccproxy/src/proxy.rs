@@ -21,10 +21,13 @@
 //! **The probe only covers startup.** A proxy that is alive at boot and dies
 //! later (a Clash exit node failing, a tunnel daemon restarting) used to keep
 //! every request pointed at it until someone noticed and restarted the proxy.
-//! Under the `default` policy that gap is closed at runtime: an attempt that
-//! fails with [`TransportFault::is_proxy_attributable`] increments a streak,
-//! any attempt that reaches the upstream clears it, and three consecutive
-//! faults abandon the proxy and go direct (a warning names the streak).
+//! Under the `default` policy that gap is closed at runtime: a proxied
+//! attempt that fails with [`TransportFault::is_proxy_attributable`]
+//! increments a streak, any proxied attempt that reaches the upstream clears
+//! it, and three consecutive faults abandon the proxy and go direct (a
+//! warning names the streak). Attempts routed direct — loopback, `noProxy`
+//! hosts, a `direct` plan — are ignored in both directions: they never prove
+//! anything about the proxy.
 //!
 //! Abandonment is not permanent. When the `autoRecoverProxy` setting is on
 //! (the default) a background thread probes once a minute while the plan is
@@ -144,22 +147,41 @@ impl Egress {
         self.proxy.is_some() && !self.is_degraded()
     }
 
+    /// The plan's live state as one snapshot: `(proxied, degraded)`.
+    ///
+    /// Derived from a single read of the degraded flag, so a concurrent flip
+    /// cannot yield an impossible pair like `(true, true)` in `/health`.
+    #[must_use]
+    pub fn state(&self) -> (bool, bool) {
+        let degraded = self.is_degraded();
+        (self.proxy.is_some() && !degraded, degraded)
+    }
+
     /// Account for one upstream attempt, and abandon a dead proxy once the
     /// evidence is decisive.
     ///
-    /// `fault` is `None` when the attempt produced a response: reaching the
-    /// upstream — even with an HTTP error status — proves the proxy carried the
-    /// traffic, so it clears the streak. A fault that is *not* proxy-attributable
-    /// (a header timeout, say) proves the same thing and is treated identically;
-    /// only [`TransportFault::is_proxy_attributable`] classes keep a streak
-    /// alive, because only they are consistent with a tunnel that never reached
-    /// the far side.
+    /// `route` is how the attempt actually travelled. A [`Route::Direct`]
+    /// attempt — loopback, a `noProxy` host, or any plan with no proxy — says
+    /// nothing about the proxy in either direction: it is ignored rather than
+    /// allowed to condemn it or clear a streak built by proxied traffic.
     ///
-    /// No-op unless the policy is a preference and the proxy is still in use,
-    /// so an explicit URL keeps failing loudly as its own documentation
-    /// promises.
-    pub fn report_attempt(&self, fault: Option<&TransportFault>) {
-        if !self.auto_fallback || self.proxy.is_none() || self.is_degraded() {
+    /// `fault` is `None` when a proxied attempt produced a response: reaching
+    /// the upstream — even with an HTTP error status — proves the proxy carried
+    /// the traffic, so it clears the streak. A fault that is *not*
+    /// proxy-attributable (a header timeout, say) proves the same thing and is
+    /// treated identically; only [`TransportFault::is_proxy_attributable`]
+    /// classes keep a streak alive, because only they are consistent with a
+    /// tunnel that never reached the far side.
+    ///
+    /// No-op unless the attempt went through the proxy, the policy is a
+    /// preference, and the proxy is still in use, so an explicit URL keeps
+    /// failing loudly as its own documentation promises.
+    pub fn report_attempt(&self, route: Route, fault: Option<&TransportFault>) {
+        if route == Route::Direct
+            || !self.auto_fallback
+            || self.proxy.is_none()
+            || self.is_degraded()
+        {
             return;
         }
         let attributable = fault.is_some_and(TransportFault::is_proxy_attributable);
@@ -302,11 +324,12 @@ pub fn route_for(url: &str) -> Route {
 
 /// Account for one upstream attempt against the installed egress plan.
 ///
-/// The attempt layer calls this once per attempt with the classified fault
-/// (`None` when a response arrived). Kept here rather than in `upstream` so the
-/// verdict — degrade or keep — is made by the module that owns the policy.
-pub fn report_attempt(fault: Option<&TransportFault>) {
-    installed().report_attempt(fault);
+/// The attempt layer calls this once per attempt with the route it took and
+/// the classified fault (`None` when a response arrived). Kept here rather
+/// than in `upstream` so the verdict — degrade or keep — is made by the module
+/// that owns the policy.
+pub fn report_attempt(route: Route, fault: Option<&TransportFault>) {
+    installed().report_attempt(route, fault);
 }
 
 /// The installed plan's live state, for `/health`: `(proxied, degraded)`.
@@ -316,17 +339,15 @@ pub fn report_attempt(fault: Option<&TransportFault>) {
 /// (and after a recovery brings the proxy back).
 #[must_use]
 pub fn live_state() -> (bool, bool) {
-    let e = installed();
-    (e.is_proxied(), e.is_degraded())
+    installed().state()
 }
 
 /// Start the background probe that re-enables a degraded proxy.
 ///
 /// Only a recoverable plan starts a thread (`default` policy with the
 /// `autoRecoverProxy` switch on); a direct, pinned, or switch-off plan adds no
-/// background work. The loop sleeps [`RECOVERY_INTERVAL`] between checks and
-/// only dials the proxy while the plan is degraded — a healthy plan never
-/// spends a probe.
+/// background work. The loop sleeps a minute between checks and only dials
+/// the proxy while the plan is degraded — a healthy plan never spends a probe.
 pub fn spawn_recovery() {
     let plan = installed();
     if !plan.auto_recover || !plan.auto_fallback || plan.proxy_url.is_none() {
@@ -749,11 +770,11 @@ mod tests {
         // streak existed the proxy stayed selected forever.
         let e = egress_with(&[]);
         for _ in 1..PROXY_FAULT_LIMIT {
-            e.report_attempt(Some(&TransportFault::Reset));
+            e.report_attempt(Route::ViaProxy, Some(&TransportFault::Reset));
             assert!(!e.is_degraded(), "must not condemn on a partial streak");
             assert_eq!(e.route_for("https://api.commandcode.ai/x"), Route::ViaProxy);
         }
-        e.report_attempt(Some(&TransportFault::ProxyFailed));
+        e.report_attempt(Route::ViaProxy, Some(&TransportFault::ProxyFailed));
         assert!(e.is_degraded());
         assert!(!e.is_proxied());
         // Degraded means direct *everywhere*, including hosts that a fresh plan
@@ -767,11 +788,11 @@ mod tests {
         // the proxy is gone. Reaching the upstream — even with an HTTP error,
         // which arrives here as `None` — is the proof that clears it.
         let e = egress_with(&[]);
-        e.report_attempt(Some(&TransportFault::Reset));
-        e.report_attempt(Some(&TransportFault::Reset));
-        e.report_attempt(None);
-        e.report_attempt(Some(&TransportFault::Reset));
-        e.report_attempt(Some(&TransportFault::Reset));
+        e.report_attempt(Route::ViaProxy, Some(&TransportFault::Reset));
+        e.report_attempt(Route::ViaProxy, Some(&TransportFault::Reset));
+        e.report_attempt(Route::ViaProxy, None);
+        e.report_attempt(Route::ViaProxy, Some(&TransportFault::Reset));
+        e.report_attempt(Route::ViaProxy, Some(&TransportFault::Reset));
         assert!(!e.is_degraded());
         assert_eq!(e.route_for("https://api.commandcode.ai/x"), Route::ViaProxy);
     }
@@ -783,9 +804,9 @@ mod tests {
         // otherwise a slow upstream would silently switch the egress path.
         let e = egress_with(&[]);
         for _ in 0..PROXY_FAULT_LIMIT.saturating_mul(3) {
-            e.report_attempt(Some(&TransportFault::HeaderTimeout));
-            e.report_attempt(Some(&TransportFault::Dns));
-            e.report_attempt(Some(&TransportFault::ConnectTimeout));
+            e.report_attempt(Route::ViaProxy, Some(&TransportFault::HeaderTimeout));
+            e.report_attempt(Route::ViaProxy, Some(&TransportFault::Dns));
+            e.report_attempt(Route::ViaProxy, Some(&TransportFault::ConnectTimeout));
         }
         assert!(!e.is_degraded());
     }
@@ -796,7 +817,7 @@ mod tests {
         // errors, not be bypassed into looking like a flaky upstream.
         let e = pinned_egress();
         for _ in 0..PROXY_FAULT_LIMIT.saturating_mul(5) {
-            e.report_attempt(Some(&TransportFault::Reset));
+            e.report_attempt(Route::ViaProxy, Some(&TransportFault::Reset));
         }
         assert!(!e.is_degraded());
         assert_eq!(e.route_for("https://api.commandcode.ai/x"), Route::ViaProxy);
@@ -806,7 +827,7 @@ mod tests {
     fn a_direct_plan_has_nothing_to_degrade() {
         let e = direct_egress();
         for _ in 0..PROXY_FAULT_LIMIT.saturating_mul(5) {
-            e.report_attempt(Some(&TransportFault::Reset));
+            e.report_attempt(Route::ViaProxy, Some(&TransportFault::Reset));
         }
         assert!(!e.is_degraded());
         assert!(!e.is_proxied());
@@ -815,7 +836,7 @@ mod tests {
     /// Put a plan in the degraded state the way runtime traffic does.
     fn degrade(e: &Egress) {
         for _ in 0..PROXY_FAULT_LIMIT {
-            e.report_attempt(Some(&TransportFault::Reset));
+            e.report_attempt(Route::ViaProxy, Some(&TransportFault::Reset));
         }
         assert!(e.is_degraded());
     }
@@ -849,10 +870,10 @@ mod tests {
 
         // The outage's streak must not carry over: one reset after recovery is
         // ordinary noise, not an immediate second fallback.
-        e.report_attempt(Some(&TransportFault::Reset));
+        e.report_attempt(Route::ViaProxy, Some(&TransportFault::Reset));
         assert!(!e.is_degraded());
         for _ in 1..PROXY_FAULT_LIMIT {
-            e.report_attempt(Some(&TransportFault::Reset));
+            e.report_attempt(Route::ViaProxy, Some(&TransportFault::Reset));
         }
         assert!(e.is_degraded(), "the next full streak degrades again");
     }
@@ -901,5 +922,79 @@ mod tests {
         assert_eq!(e.route_for("https://api.commandcode.ai/x"), Route::Direct);
         assert!(e.recover_if_healthy(true));
         assert_eq!(e.route_for("https://api.commandcode.ai/x"), Route::ViaProxy);
+    }
+
+    #[test]
+    fn direct_route_attempts_neither_condemn_nor_clear_the_proxy() {
+        // A loopback or `noProxy` host never traversed the proxy, so its
+        // resets cannot build a streak — and its successes cannot erase one
+        // built by proxied traffic either.
+        let e = egress_with(&[]);
+        for _ in 0..PROXY_FAULT_LIMIT.saturating_mul(5) {
+            e.report_attempt(Route::Direct, Some(&TransportFault::Reset));
+        }
+        assert!(!e.is_degraded());
+
+        e.report_attempt(Route::ViaProxy, Some(&TransportFault::Reset));
+        e.report_attempt(Route::ViaProxy, Some(&TransportFault::Reset));
+        e.report_attempt(Route::Direct, None);
+        e.report_attempt(Route::Direct, Some(&TransportFault::Reset));
+        assert!(
+            !e.is_degraded(),
+            "direct-route traffic must not clear the streak"
+        );
+        e.report_attempt(Route::ViaProxy, Some(&TransportFault::Reset));
+        assert!(e.is_degraded());
+    }
+
+    #[test]
+    fn only_one_thread_reports_the_recovery_of_a_degraded_proxy() {
+        use std::sync::{Arc, Barrier};
+        let e = Arc::new(planned(&[], true, true));
+        const THREADS: usize = 8;
+        let barrier = Arc::new(Barrier::new(THREADS));
+        let handles: Vec<_> = (0..THREADS)
+            .map(|_| {
+                let e = Arc::clone(&e);
+                let barrier = Arc::clone(&barrier);
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    u32::from(e.recover_if_healthy(true))
+                })
+            })
+            .collect();
+        let winners: u32 = handles
+            .into_iter()
+            .map(|h| h.join().expect("recovery worker panicked"))
+            .sum();
+        assert_eq!(
+            winners, 1,
+            "recovery must be reported to exactly one caller"
+        );
+        assert_eq!(e.state(), (true, false));
+    }
+
+    #[test]
+    fn repeated_degrade_and_recover_cycles_keep_the_state_machine_consistent() {
+        let e = planned(&[], true, false);
+        for cycle in 0..500 {
+            assert_eq!(e.state(), (true, false), "cycle {cycle} start");
+            degrade(&e);
+            assert_eq!(e.state(), (false, true), "cycle {cycle} degraded");
+            // The first probe may fail without changing the state or the streak.
+            assert!(!e.recover_if_healthy(false));
+            assert_eq!(e.state(), (false, true));
+            assert!(e.recover_if_healthy(true), "cycle {cycle} recovers once");
+            assert!(
+                !e.recover_if_healthy(true),
+                "cycle {cycle} recovers only once"
+            );
+            assert_eq!(e.state(), (true, false), "cycle {cycle} recovered");
+            // Each cycle starts with a fresh streak.
+            e.report_attempt(Route::ViaProxy, Some(&TransportFault::Reset));
+            assert!(!e.is_degraded(), "cycle {cycle} needs a full streak again");
+            // Clear the partial streak so the next cycle starts from zero.
+            e.report_attempt(Route::ViaProxy, None);
+        }
     }
 }

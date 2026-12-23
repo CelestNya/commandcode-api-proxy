@@ -224,7 +224,9 @@ impl FileConfig {
             image_compress: v.get("imageCompress").and_then(serde_json::Value::as_bool),
             image_compress_quality: n("imageCompressQuality"),
             image_compress_min_bytes: n("imageCompressMinBytes"),
-            auto_recover_proxy: v.get("autoRecoverProxy").and_then(serde_json::Value::as_bool),
+            auto_recover_proxy: v
+                .get("autoRecoverProxy")
+                .and_then(serde_json::Value::as_bool),
         }
     }
 }
