@@ -101,6 +101,10 @@ fn main() {
     // log rather than inferred from the environment.
     let egress = ccproxy::proxy::init(&config);
     ccproxy::log::info(&egress.note);
+    // A degraded proxy is probed once a minute and switched back on when it
+    // answers; the thread only dials while degraded, so a healthy plan costs
+    // nothing.
+    ccproxy::proxy::spawn_recovery();
 
     // CC's server blocks a stale `x-command-code-version`, so the published
     // version is consulted before serving — within a hard budget. The lookup

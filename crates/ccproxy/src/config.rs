@@ -48,6 +48,10 @@ const NO_OUTPUT_TIMEOUT_DEFAULT_MS: u64 = 30_000;
 /// times in total (the original plus three).
 const NO_OUTPUT_RETRIES_DEFAULT: u64 = 3;
 const NO_OUTPUT_RETRIES_MAX: u64 = 10;
+/// Default for `autoRecoverProxy`: a proxy that was only briefly unreachable
+/// (Clash restarting, a failing node) should be used again once it answers,
+/// without anyone restarting ccproxy.
+pub const AUTO_RECOVER_PROXY_DEFAULT: bool = true;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Config {
@@ -81,6 +85,10 @@ pub struct Config {
     /// Hosts that bypass the proxy even when one is set (`NO_PROXY` in the
     /// config file, comma-separated). Loopback is always bypassed regardless.
     pub no_proxy: Vec<String>,
+    /// With the `default` policy, probe a degraded proxy once a minute and
+    /// switch back to it as soon as it answers again. Off = a fallback lasts
+    /// until the next restart.
+    pub auto_recover_proxy: bool,
 }
 
 /// The defaults for the proxy policy, so a struct literal (mostly test
@@ -111,6 +119,7 @@ impl Default for Config {
             image_compress: crate::image_compress::ImageCompressConfig::default(),
             proxy: ProxySetting::Default,
             no_proxy: Vec::new(),
+            auto_recover_proxy: AUTO_RECOVER_PROXY_DEFAULT,
         }
     }
 }
@@ -186,6 +195,7 @@ pub struct FileConfig {
     pub image_compress: Option<bool>,
     pub image_compress_quality: Option<u64>,
     pub image_compress_min_bytes: Option<u64>,
+    pub auto_recover_proxy: Option<bool>,
 }
 
 impl FileConfig {
@@ -214,6 +224,7 @@ impl FileConfig {
             image_compress: v.get("imageCompress").and_then(serde_json::Value::as_bool),
             image_compress_quality: n("imageCompressQuality"),
             image_compress_min_bytes: n("imageCompressMinBytes"),
+            auto_recover_proxy: v.get("autoRecoverProxy").and_then(serde_json::Value::as_bool),
         }
     }
 }
@@ -348,6 +359,12 @@ pub fn load_with_file(argv: &[String], env: &EnvLookup, file: &FileConfig) -> Co
     let proxy = proxy_raw.map_or(ProxySetting::Default, |raw| ProxySetting::parse(&raw));
     let no_proxy =
         parse_no_proxy(non_empty(env("NO_PROXY").as_deref()).or_else(|| file.no_proxy.clone()));
+    // A typoed env value falls through to the file, like the other switches.
+    let auto_recover_proxy = env("CC_AUTO_RECOVER_PROXY")
+        .as_deref()
+        .and_then(parse_bool_word)
+        .or(file.auto_recover_proxy)
+        .unwrap_or(AUTO_RECOVER_PROXY_DEFAULT);
 
     // With compression enabled the translated body can only shrink, so the
     // incoming guard must not veto screenshot-heavy requests before the
@@ -375,6 +392,7 @@ pub fn load_with_file(argv: &[String], env: &EnvLookup, file: &FileConfig) -> Co
         image_compress,
         proxy,
         no_proxy,
+        auto_recover_proxy,
     }
 }
 
@@ -862,6 +880,26 @@ mod tests {
         assert!(!resolved(Some("banana"), Some(false)));
         // A well-formed env wins over the file.
         assert!(!resolved(Some("0"), Some(true)));
+    }
+
+    #[test]
+    fn the_auto_recover_switch_defaults_on_and_obeys_env_over_file() {
+        // Default: on — a proxy that comes back should be used again without
+        // a restart.
+        let c = load_with_file(&[], &no_env, &FileConfig::default());
+        assert!(c.auto_recover_proxy);
+
+        let file = FileConfig::parse(r#"{"autoRecoverProxy":false}"#);
+        assert_eq!(file.auto_recover_proxy, Some(false));
+        let c = load_with_file(&[], &no_env, &file);
+        assert!(!c.auto_recover_proxy);
+
+        // A well-formed env value wins over the file; a typo falls through to
+        // the file rather than silently flipping the switch.
+        let c = load_with_file(&[], &env_of(&[("CC_AUTO_RECOVER_PROXY", "1")]), &file);
+        assert!(c.auto_recover_proxy);
+        let c = load_with_file(&[], &env_of(&[("CC_AUTO_RECOVER_PROXY", "banana")]), &file);
+        assert!(!c.auto_recover_proxy);
     }
 
     #[test]

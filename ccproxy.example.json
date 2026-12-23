@@ -7,6 +7,8 @@
   "noProxy": "localhost,127.0.0.1",
   "_noProxy": "即使启用了代理也不走代理的主机（逗号或分号分隔）。回环地址始终豁免。",
 
+  "_autoRecoverProxy": "自动恢复代理连接（默认 true）：代理中断回退直连后每 60 秒探测一次，恢复即切回代理（仅 proxy=default 生效）。关闭后回退沿用直连直到重启。",
+
   "_host": "监听地址，默认 127.0.0.1",
   "_port": "监听端口，默认 8787",
   "_logLevel": "debug / info / warn / error，默认 info",

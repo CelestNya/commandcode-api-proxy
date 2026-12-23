@@ -150,6 +150,15 @@ pub const FIELDS: &[Field] = &[
             "default = 探测系统代理，不可用就直连；direct = 从不使用代理；也可填 http://host:port",
     },
     Field {
+        key: "autoRecoverProxy",
+        label: "自动恢复代理连接",
+        group: "网络",
+        kind: Kind::Bool,
+        env: Some("CC_AUTO_RECOVER_PROXY"),
+        default: "true",
+        note: "代理中断回退直连后，每 60 秒探测一次，通了自动切回代理（仅 proxy=default 生效）",
+    },
+    Field {
         key: "imageCompress",
         label: "图片压缩",
         group: "图片压缩",

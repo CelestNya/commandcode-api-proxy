@@ -21,14 +21,18 @@
 //! **The probe only covers startup.** A proxy that is alive at boot and dies
 //! later (a Clash exit node failing, a tunnel daemon restarting) used to keep
 //! every request pointed at it until someone noticed and restarted the proxy.
-//! Under the `default` policy that gap is now closed at runtime: an attempt
-//! that fails with [`TransportFault::is_proxy_attributable`] increments a
-//! streak, any attempt that reaches the upstream clears it, and three
-//! consecutive faults abandon the proxy for the rest of the process (a warning
-//! names the streak and says how to force it back). The
-//! policy is a preference, so honouring it early is the behaviour its own
-//! documentation promises; the explicit-URL policy keeps failing loudly
-//! instead, because there the operator asked for that hop specifically.
+//! Under the `default` policy that gap is closed at runtime: an attempt that
+//! fails with [`TransportFault::is_proxy_attributable`] increments a streak,
+//! any attempt that reaches the upstream clears it, and three consecutive
+//! faults abandon the proxy and go direct (a warning names the streak).
+//!
+//! Abandonment is not permanent. When the `autoRecoverProxy` setting is on
+//! (the default) a background thread probes once a minute while the plan is
+//! degraded and re-enables the proxy as soon as a request through it succeeds
+//! again — the same path recovers a system proxy that was simply not up yet at
+//! startup. With the switch off a fallback lasts until the next restart. The
+//! explicit-URL policy never degrades at all: there the operator asked for
+//! that hop specifically, so a dead proxy keeps failing loudly.
 //!
 //! `NO_PROXY` is served by holding two agents — proxied and direct — and
 //! choosing per URL host, which is the only way to honour the list on `ureq`
@@ -53,10 +57,13 @@ const PROXY_FAULT_LIMIT: u32 = 3;
 
 /// How long a proxy probe may take before it is judged unusable.
 ///
-/// Short on purpose: this runs once at startup, and a proxy too slow to
-/// complete a small request would make every real request worse than going
-/// direct.
+/// Short on purpose: the startup probe gates the listener, and a proxy too
+/// slow to complete a small request would make every real request worse than
+/// going direct.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// How often a degraded proxy is probed for recovery.
+const RECOVERY_INTERVAL: Duration = Duration::from_secs(60);
 
 /// What a probe fetches. A real host on the far side of the proxy that answers
 /// cheaply and needs no API key.
@@ -64,14 +71,19 @@ const PROBE_URL: &str = "https://api.commandcode.ai/health";
 
 /// The resolved egress plan: how to reach the network, plus the log note.
 pub struct Egress {
-    /// The proxy to use, if one was selected. `None` means direct for every
-    /// host, which is also the fallback the `default` policy takes.
+    /// The proxy to use whenever the plan is not degraded. `None` means direct
+    /// for every host, which is also what a non-recoverable fallback leaves.
     proxy: Option<ureq::Proxy>,
-    using_proxy: bool,
+    /// The proxy URL, kept so the recovery probe can re-dial it after a
+    /// fallback. `Some` exactly when `proxy` is `Some`.
+    proxy_url: Option<String>,
     /// Whether the proxy may be abandoned at runtime — that is, whether the
     /// policy was a preference (`default`) rather than an instruction (an
-    /// explicit URL). `false` pins `using_proxy` for the process's lifetime.
+    /// explicit URL). `false` pins the plan for the process's lifetime.
     auto_fallback: bool,
+    /// Whether a degraded proxy is re-enabled when a recovery probe succeeds
+    /// (the `autoRecoverProxy` setting). Only ever set on a recoverable plan.
+    auto_recover: bool,
     /// The proxy was abandoned mid-flight; read on every request so the next
     /// attempt after the verdict already dials direct.
     degraded: AtomicBool,
@@ -104,7 +116,7 @@ impl Egress {
     /// route is direct for every host, and saying otherwise would put
     /// [`Route::ViaProxy`] on faults the proxy no longer carries.
     fn bypasses(&self, url: &str) -> bool {
-        if !self.using_proxy || self.is_degraded() {
+        if self.proxy.is_none() || self.is_degraded() {
             return true;
         }
         let Some(host) = host_of(url) else {
@@ -129,7 +141,7 @@ impl Egress {
     /// Whether a proxy was selected and is still in use.
     #[must_use]
     pub fn is_proxied(&self) -> bool {
-        self.using_proxy && !self.is_degraded()
+        self.proxy.is_some() && !self.is_degraded()
     }
 
     /// Account for one upstream attempt, and abandon a dead proxy once the
@@ -147,7 +159,7 @@ impl Egress {
     /// so an explicit URL keeps failing loudly as its own documentation
     /// promises.
     pub fn report_attempt(&self, fault: Option<&TransportFault>) {
-        if !self.auto_fallback || !self.using_proxy || self.is_degraded() {
+        if !self.auto_fallback || self.proxy.is_none() || self.is_degraded() {
             return;
         }
         let attributable = fault.is_some_and(TransportFault::is_proxy_attributable);
@@ -166,12 +178,40 @@ impl Egress {
         // `swap` rather than `store`: only the thread that flips the flag logs,
         // so a burst of failures cannot print the verdict several times.
         if !self.degraded.swap(true, Ordering::Relaxed) {
+            let tail = if self.auto_recover {
+                format!(
+                    "已放弃代理，改走直连；每 {} 秒探测一次，代理恢复后自动切回",
+                    RECOVERY_INTERVAL.as_secs()
+                )
+            } else {
+                "已放弃代理，改走直连，直到下次重启".to_string()
+            };
             crate::log::warn(&format!(
-                "出站代理连续 {streak} 次传输失败（连接在 TLS 握手前就被中断）——\
-                 已放弃代理，改走直连，直到下次重启。proxy=\"default\" 允许回退；\
-                 要强制走该代理请把 ccproxy.json 的 proxy 设成它的地址"
+                "出站代理连续 {streak} 次传输失败（连接在 TLS 握手前就被中断）——{tail}。\
+                 proxy=\"default\" 允许回退；要强制走该代理请把 ccproxy.json 的 proxy 设成它的地址"
             ));
         }
+    }
+
+    /// Re-enable a degraded proxy after a successful recovery probe.
+    ///
+    /// Returns `true` only for the call that actually flips the state, so the
+    /// caller logs the recovery exactly once. Nothing happens when the switch
+    /// is off, the plan was never recoverable (`direct`, an explicit URL), or
+    /// the plan is not currently degraded — a misconfigured flag on a pinned
+    /// plan cannot make it silently start proxying.
+    #[must_use]
+    pub fn recover_if_healthy(&self, healthy: bool) -> bool {
+        if !healthy || !self.auto_recover || !self.auto_fallback || self.proxy.is_none() {
+            return false;
+        }
+        if !self.degraded.swap(false, Ordering::Relaxed) {
+            return false;
+        }
+        // A fresh start: the old streak belonged to the outage, not to the
+        // first failure after the proxy came back.
+        self.consecutive_faults.store(0, Ordering::Relaxed);
+        true
     }
 
     /// The proxy to apply to `url`: `Some` only when one is configured and the
@@ -272,11 +312,50 @@ pub fn report_attempt(fault: Option<&TransportFault>) {
 /// The installed plan's live state, for `/health`: `(proxied, degraded)`.
 ///
 /// The startup note describes the decision made at boot; this reports what is
-/// true now, which is the difference that matters after a runtime fallback.
+/// true now, which is the difference that matters after a runtime fallback
+/// (and after a recovery brings the proxy back).
 #[must_use]
 pub fn live_state() -> (bool, bool) {
     let e = installed();
     (e.is_proxied(), e.is_degraded())
+}
+
+/// Start the background probe that re-enables a degraded proxy.
+///
+/// Only a recoverable plan starts a thread (`default` policy with the
+/// `autoRecoverProxy` switch on); a direct, pinned, or switch-off plan adds no
+/// background work. The loop sleeps [`RECOVERY_INTERVAL`] between checks and
+/// only dials the proxy while the plan is degraded — a healthy plan never
+/// spends a probe.
+pub fn spawn_recovery() {
+    let plan = installed();
+    if !plan.auto_recover || !plan.auto_fallback || plan.proxy_url.is_none() {
+        return;
+    }
+    static STARTED: AtomicBool = AtomicBool::new(false);
+    if STARTED.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    let spawned = std::thread::Builder::new()
+        .name("ccproxy-proxy-recover".into())
+        .spawn(|| loop {
+            std::thread::sleep(RECOVERY_INTERVAL);
+            let plan = installed();
+            if !plan.is_degraded() {
+                continue;
+            }
+            let Some(url) = plan.proxy_url.as_deref() else {
+                continue;
+            };
+            if plan.recover_if_healthy(probe(url)) {
+                crate::log::info(&format!(
+                    "出站代理 {url} 探测通过，已自动恢复走代理（此前因故障降级为直连）"
+                ));
+            }
+        });
+    if spawned.is_err() {
+        crate::log::warn("无法启动代理自动恢复线程");
+    }
 }
 
 fn fallback_config() -> Config {
@@ -295,23 +374,30 @@ fn fallback_config() -> Config {
         image_compress: crate::image_compress::ImageCompressConfig::default(),
         proxy: ProxySetting::Default,
         no_proxy: Vec::new(),
+        auto_recover_proxy: crate::config::AUTO_RECOVER_PROXY_DEFAULT,
     }
 }
 
-/// Assemble a plan. `using_proxy` is derived from the proxy itself: every
-/// branch either has a proxy or is direct, and letting the two drift apart is
-/// how a plan ends up claiming to proxy nothing.
+/// Assemble a plan. Whether a proxy is usable is derived from `proxy` itself:
+/// every branch either has one or is direct, and letting the two drift apart
+/// is how a plan ends up claiming to proxy nothing. `proxy_url` travels with
+/// `proxy` — `Some` exactly when the recovery probe has a URL to dial.
 fn plan(
     proxy: Option<ureq::Proxy>,
+    proxy_url: Option<String>,
     auto_fallback: bool,
+    auto_recover: bool,
+    degraded: bool,
     no_proxy: Vec<String>,
     note: String,
 ) -> Egress {
+    debug_assert_eq!(proxy.is_some(), proxy_url.is_some());
     Egress {
-        using_proxy: proxy.is_some(),
         proxy,
+        proxy_url,
         auto_fallback,
-        degraded: AtomicBool::new(false),
+        auto_recover: auto_fallback && auto_recover,
+        degraded: AtomicBool::new(degraded),
         consecutive_faults: AtomicU32::new(0),
         no_proxy,
         note,
@@ -324,6 +410,9 @@ fn resolve(config: &Config) -> Egress {
         // An instruction, not a preference: nothing to fall back to.
         ProxySetting::Direct => plan(
             None,
+            None,
+            false,
+            false,
             false,
             no_proxy,
             "出站代理: 直连（配置为 direct）".into(),
@@ -334,6 +423,9 @@ fn resolve(config: &Config) -> Egress {
             // into looking like a flaky upstream.
             Ok(p) => plan(
                 Some(p),
+                Some(url.clone()),
+                false,
+                false,
                 false,
                 no_proxy,
                 format!("出站代理: {url}（配置为显式，始终使用）"),
@@ -347,6 +439,9 @@ fn resolve(config: &Config) -> Egress {
                 ));
                 plan(
                     None,
+                    None,
+                    false,
+                    false,
                     false,
                     no_proxy,
                     format!("出站代理: 配置无效（{url}）— 地址无法解析，请修正配置"),
@@ -356,19 +451,48 @@ fn resolve(config: &Config) -> Egress {
         ProxySetting::Default => match system_proxy() {
             None => plan(
                 None,
+                None,
+                false,
+                false,
                 false,
                 no_proxy,
                 "出站代理: 直连（系统未配置代理）".into(),
             ),
             Some(url) => match ureq::Proxy::new(url.as_str()) {
-                // The probe only proves the proxy worked *at startup*; the
-                // runtime streak is what catches it dying later.
+                // The probe proves the proxy worked at startup; the runtime
+                // streak catches it dying later.
                 Ok(p) if probe(&url) => plan(
                     Some(p),
+                    Some(url.clone()),
                     true,
+                    config.auto_recover_proxy,
+                    false,
                     no_proxy,
                     format!("出站代理: {url}（系统代理，探测通过；失败可自动回退直连）"),
                 ),
+                // Configured but not answering yet (the proxy starts before
+                // Clash does, or the tunnel is mid-restart). With the recovery
+                // switch on, keep the proxy degraded instead of discarding it,
+                // so the background probe can bring it back without a restart.
+                Ok(p) if config.auto_recover_proxy => {
+                    crate::log::warn(&format!(
+                        "系统代理 {url} 探测失败；先走直连，每 {} 秒重试一次，恢复后自动切回\
+                         （要立即强制使用请把 proxy 设为该地址）",
+                        RECOVERY_INTERVAL.as_secs()
+                    ));
+                    plan(
+                        Some(p),
+                        Some(url.clone()),
+                        true,
+                        true,
+                        true,
+                        no_proxy,
+                        format!(
+                            "出站代理: 直连（系统代理 {url} 探测失败，每 {} 秒重试，恢复后自动切回）",
+                            RECOVERY_INTERVAL.as_secs()
+                        ),
+                    )
+                }
                 Ok(_) => {
                     crate::log::warn(&format!(
                         "系统代理 {url} 探测失败；回退直连（proxy=\"default\" 允许回退，\
@@ -376,6 +500,9 @@ fn resolve(config: &Config) -> Egress {
                     ));
                     plan(
                         None,
+                        None,
+                        false,
+                        false,
                         false,
                         no_proxy,
                         format!("出站代理: 直连（系统代理 {url} 探测失败，已回退）"),
@@ -385,6 +512,9 @@ fn resolve(config: &Config) -> Egress {
                     crate::log::warn(&format!("系统代理地址无法解析（{url}）: {e}；回退直连"));
                     plan(
                         None,
+                        None,
+                        false,
+                        false,
                         false,
                         no_proxy,
                         "出站代理: 直连（系统代理地址无法解析）".into(),
@@ -489,19 +619,33 @@ fn probe(url: &str) -> bool {
 mod tests {
     use super::*;
 
-    fn egress_with(no_proxy: &[&str]) -> Egress {
+    const TEST_PROXY: &str = "http://127.0.0.1:7897";
+
+    /// A `default`-policy plan: the proxy is present and degradable, and the
+    /// recovery switch is off unless the test asks for it.
+    fn planned(no_proxy: &[&str], auto_recover: bool, degraded: bool) -> Egress {
         plan(
-            Some(ureq::Proxy::new("http://127.0.0.1:7897").unwrap()),
+            Some(ureq::Proxy::new(TEST_PROXY).unwrap()),
+            Some(TEST_PROXY.into()),
             true,
+            auto_recover,
+            degraded,
             no_proxy.iter().map(|s| (*s).to_string()).collect(),
             String::new(),
         )
     }
 
+    fn egress_with(no_proxy: &[&str]) -> Egress {
+        planned(no_proxy, false, false)
+    }
+
     /// An explicit-URL plan: the proxy is pinned, so it must never be abandoned.
     fn pinned_egress() -> Egress {
         plan(
-            Some(ureq::Proxy::new("http://127.0.0.1:7897").unwrap()),
+            Some(ureq::Proxy::new(TEST_PROXY).unwrap()),
+            Some(TEST_PROXY.into()),
+            false,
+            false,
             false,
             Vec::new(),
             String::new(),
@@ -509,7 +653,7 @@ mod tests {
     }
 
     fn direct_egress() -> Egress {
-        plan(None, false, Vec::new(), String::new())
+        plan(None, None, false, false, false, Vec::new(), String::new())
     }
 
     #[test]
@@ -666,5 +810,96 @@ mod tests {
         }
         assert!(!e.is_degraded());
         assert!(!e.is_proxied());
+    }
+
+    /// Put a plan in the degraded state the way runtime traffic does.
+    fn degrade(e: &Egress) {
+        for _ in 0..PROXY_FAULT_LIMIT {
+            e.report_attempt(Some(&TransportFault::Reset));
+        }
+        assert!(e.is_degraded());
+    }
+
+    #[test]
+    fn a_degraded_proxy_is_restored_after_a_successful_probe() {
+        let e = planned(&[], true, false);
+        degrade(&e);
+        assert!(!e.is_proxied());
+        assert_eq!(e.route_for("https://api.commandcode.ai/x"), Route::Direct);
+
+        // A probe that still fails changes nothing: stay direct.
+        assert!(!e.recover_if_healthy(false));
+        assert!(e.is_degraded());
+        assert_eq!(e.route_for("https://api.commandcode.ai/x"), Route::Direct);
+
+        // The first healthy probe flips the route back; later ones are no-ops
+        // so the caller logs the recovery exactly once.
+        assert!(e.recover_if_healthy(true));
+        assert!(!e.is_degraded());
+        assert!(e.is_proxied());
+        assert_eq!(e.route_for("https://api.commandcode.ai/x"), Route::ViaProxy);
+        assert!(!e.recover_if_healthy(true), "only the flip reports true");
+    }
+
+    #[test]
+    fn a_recovered_proxy_needs_a_fresh_streak_to_degrade_again() {
+        let e = planned(&[], true, false);
+        degrade(&e);
+        assert!(e.recover_if_healthy(true));
+
+        // The outage's streak must not carry over: one reset after recovery is
+        // ordinary noise, not an immediate second fallback.
+        e.report_attempt(Some(&TransportFault::Reset));
+        assert!(!e.is_degraded());
+        for _ in 1..PROXY_FAULT_LIMIT {
+            e.report_attempt(Some(&TransportFault::Reset));
+        }
+        assert!(e.is_degraded(), "the next full streak degrades again");
+    }
+
+    #[test]
+    fn the_recovery_switch_off_keeps_a_degraded_proxy_direct() {
+        let e = planned(&[], false, false);
+        degrade(&e);
+        assert!(!e.recover_if_healthy(true), "the switch is off");
+        assert!(e.is_degraded());
+        assert_eq!(e.route_for("https://api.commandcode.ai/x"), Route::Direct);
+    }
+
+    #[test]
+    fn a_pinned_or_direct_plan_is_never_recovered() {
+        let pinned = pinned_egress();
+        assert!(!pinned.recover_if_healthy(true));
+
+        // Even a flag misplaced on a non-fallback plan must not make it start
+        // proxying: `plan` only honours recovery on a degradable plan, and the
+        // gate requires the fallback permission too.
+        let misfit = plan(
+            Some(ureq::Proxy::new(TEST_PROXY).unwrap()),
+            Some(TEST_PROXY.into()),
+            false,
+            true,
+            true,
+            Vec::new(),
+            String::new(),
+        );
+        assert!(!misfit.auto_recover);
+        assert!(!misfit.recover_if_healthy(true));
+
+        assert!(!direct_egress().recover_if_healthy(true));
+    }
+
+    #[test]
+    fn a_proxy_that_failed_the_startup_probe_starts_degraded_and_can_recover() {
+        // The other half of "the proxy went away": the system proxy is
+        // configured but not yet up when ccproxy starts (Clash still booting).
+        // With the switch on the plan keeps the proxy and starts degraded, so
+        // the recovery thread can bring it back without a restart.
+        let e = planned(&[], true, true);
+        assert!(e.is_degraded());
+        assert!(!e.is_proxied());
+        assert_eq!(e.route_for("https://api.commandcode.ai/x"), Route::Direct);
+        assert!(e.recover_if_healthy(true));
+        assert_eq!(e.route_for("https://api.commandcode.ai/x"), Route::ViaProxy);
     }
 }

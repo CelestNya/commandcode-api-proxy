@@ -59,6 +59,12 @@ behaviour change, not a refactor.
   probes the system proxy at startup and keeps it only if a real request
   succeeds, `"direct"` never proxies, a URL always proxies with no fallback.
   `CC_PROXY` overrides the file. Selection logic is in `src/proxy.rs`.
+- Under `"default"`, three consecutive proxy-attributable failures fall back to
+  direct. `autoRecoverProxy` (default `true`, `CC_AUTO_RECOVER_PROXY`) probes
+  once a minute while degraded and switches back to the proxy as soon as a
+  probe succeeds — the same path recovers a system proxy that was not up yet
+  at startup. With the switch off a fallback lasts until the next restart. The
+  switch is also on the WebUI settings page; a change takes effect on restart.
 
 ### Packaging and rollback
 
