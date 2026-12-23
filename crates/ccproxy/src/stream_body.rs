@@ -49,6 +49,14 @@ impl Encoder<'_> {
         }
     }
 
+    /// Whether the encoder already consumed a terminal `finish` event.
+    fn finished(&self) -> bool {
+        match self {
+            Self::Openai(e) => e.finished(),
+            Self::Anthropic(e) => e.finished(),
+        }
+    }
+
     /// Whether a failed attempt can be recovered by splicing a replacement
     /// stream onto the response already in flight.
     fn can_splice_retry(&self) -> bool {
@@ -318,6 +326,25 @@ impl SseBody {
                     }
                 },
                 Ok(None) => {
+                    // A stream that ends without `finish` and without ever
+                    // delivering content is empty, not complete: upstream
+                    // sends `start` and then closes silently under load or on
+                    // oversized requests. Synthesising `stop` here would turn
+                    // that into a fabricated successful empty answer (clients
+                    // report EMPTY_RESPONSE, ledger records ok with no usage),
+                    // so classify it as a failure instead.
+                    let empty = {
+                        let enc = self.encoder();
+                        !enc.finished() && !enc.has_emitted_content()
+                    };
+                    if empty {
+                        let failure = StreamFailure::EmptyStream;
+                        if self.try_replacement(&failure)? {
+                            continue;
+                        }
+                        self.terminal(Some(failure));
+                        return Ok(());
+                    }
                     self.terminal(None);
                     return Ok(());
                 }
@@ -482,6 +509,9 @@ pub fn collect_non_streaming(
         // Never stop early: the whole stream is needed to build the response.
         Ok(())
     })?;
+    if collector.is_empty_stream() {
+        return Err(StreamFailure::EmptyStream);
+    }
     let built = collector.response(dialect, model, id);
     // An in-band error must not read as an assistant reply.
     built.map_err(|_| StreamFailure::Other("CC upstream generation failed".into()))

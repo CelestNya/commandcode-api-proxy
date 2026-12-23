@@ -441,14 +441,120 @@ fn a_web_page_where_the_stream_should_be_is_reported_as_such() {
 }
 
 #[test]
-fn a_done_sentinel_alone_is_a_legitimate_empty_answer() {
-    // `[DONE]` is the upstream saying "that is all" in this protocol's own
-    // words, so it must not be reclassified: only a stream that never spoke
-    // the protocol at all is an error.
+fn a_done_sentinel_alone_is_an_empty_stream_failure() {
+    // `[DONE]` says "that is all" but the stream never produced an answer or a
+    // `finish` event. Passing it through as a clean stop fabricates a
+    // successful empty reply; it is the same empty-stream failure as a bare
+    // `start`.
     let mut body = body_of(Failing::clean(&ndjson(&["[DONE]"])), Dialect::Openai, None);
     let text = read_all(&mut body);
+    assert!(text.contains("[empty-stream]"), "{text}");
     assert!(!text.contains("[no-content]"), "{text}");
+    assert!(!text.contains(r#""finish_reason":"stop""#), "{text}");
     assert!(text.ends_with("data: [DONE]\n\n"), "{text}");
+}
+
+#[test]
+fn a_start_only_stream_is_a_failure_not_an_empty_success() {
+    // Production shape on oversized requests: upstream sends `start`, stays
+    // silent ~30s, then closes cleanly with no content and no `finish`.
+    let start_only = ndjson(&[r#"{"type":"start","data":{}}"#]);
+    for dialect in [Dialect::Openai, Dialect::Anthropic] {
+        let mut body = body_of(Failing::clean(&start_only), dialect, None);
+        let text = read_all(&mut body);
+        assert!(text.contains("[empty-stream]"), "{dialect:?}: {text}");
+        assert!(
+            !text.contains(r#""finish_reason":"stop""#),
+            "{dialect:?}: {text}"
+        );
+        assert!(
+            !text.contains(r#""stop_reason":"end_turn""#),
+            "{dialect:?}: {text}"
+        );
+        if dialect == Dialect::Openai {
+            assert!(text.ends_with("data: [DONE]\n\n"), "{text}");
+        } else {
+            assert!(text.contains("event: message_stop"), "{dialect:?}: {text}");
+        }
+    }
+}
+
+#[test]
+fn an_empty_stream_is_re_sent_once_when_nothing_was_delivered() {
+    // Only the opening was delivered, so the replacement is spliced in; the
+    // client ends up with one answer and no error record.
+    let first = ndjson(&[r#"{"type":"start","data":{}}"#]);
+    let replacement = ndjson(OPENAI_EVENTS);
+    let stream = UpstreamStream::new(Box::new(Failing::clean(&first)), 800);
+    let reconnect: Box<dyn FnMut() -> Result<UpstreamStream, StreamFailure> + Send> =
+        Box::new(move || {
+            Ok(UpstreamStream::new(
+                Box::new(Failing::clean(&replacement)),
+                800,
+            ))
+        });
+    let mut body = SseBody::with_no_output_retries(
+        stream,
+        Dialect::Openai,
+        "m",
+        Some(reconnect),
+        SseBody::new_slot(),
+        None,
+        0,
+    );
+    let text = read_all(&mut body);
+    assert!(!text.contains("[empty-stream]"), "{text}");
+    assert!(text.contains(r#""content":"hi""#), "{text}");
+    assert!(text.ends_with("data: [DONE]\n\n"), "{text}");
+}
+
+#[test]
+fn a_repeated_empty_stream_is_reported_as_a_failure() {
+    // A replacement that is empty too must not restart the retry forever; the
+    // client gets the error, not a stop.
+    let start_only = ndjson(&[r#"{"type":"start","data":{}}"#]);
+    let stream = UpstreamStream::new(Box::new(Failing::clean(&start_only)), 800);
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let reconnect = {
+        let calls = Arc::clone(&calls);
+        let replacement = start_only.clone();
+        let boxed: Box<dyn FnMut() -> Result<UpstreamStream, StreamFailure> + Send> =
+            Box::new(move || {
+                calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                Ok(UpstreamStream::new(
+                    Box::new(Failing::clean(&replacement)),
+                    800,
+                ))
+            });
+        boxed
+    };
+    let mut body = SseBody::with_no_output_retries(
+        stream,
+        Dialect::Openai,
+        "m",
+        Some(reconnect),
+        SseBody::new_slot(),
+        None,
+        0,
+    );
+    let text = read_all(&mut body);
+    assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed), 1);
+    assert!(text.contains("[empty-stream]"), "{text}");
+    assert!(!text.contains(r#""finish_reason":"stop""#), "{text}");
+    assert!(text.ends_with("data: [DONE]\n\n"), "{text}");
+}
+
+#[test]
+fn a_start_only_stream_fails_the_non_streaming_collapse() {
+    let start_only = ndjson(&[r#"{"type":"start","data":{}}"#]);
+    for dialect in [Dialect::Openai, Dialect::Anthropic] {
+        let mut stream = UpstreamStream::new(Box::new(Failing::clean(&start_only)), 800);
+        let Err(err) = ccproxy::stream_body::collect_non_streaming(&mut stream, dialect, "m", "id")
+        else {
+            panic!("{dialect:?}: start-only stream collapsed into a success");
+        };
+        assert_eq!(err.tag(), "[empty-stream]", "{dialect:?}");
+    }
 }
 
 #[test]

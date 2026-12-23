@@ -249,3 +249,34 @@ fn a_refused_retry_leaves_one_row_and_reports_the_failure() {
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].0, "error", "the failure row stands");
 }
+
+#[test]
+fn an_empty_stream_is_recorded_as_an_error_row() {
+    // `start` then clean EOF is the production empty-stream shape: nothing was
+    // delivered beyond the opening, so one re-send is attempted; with no
+    // reconnect the failure becomes a single error row, never an ok row.
+    let scoped = ScopedLedger::install("empty-stream");
+    let ledger = Arc::clone(&scoped.ledger);
+    let only = ndjson(&[r#"{"type":"start","data":{}}"#]);
+    let stream = UpstreamStream::new(Scripted::clean(&only), 800);
+    let mut body = SseBody::with_outcome(
+        stream,
+        Dialect::Openai,
+        "m",
+        None,
+        SseBody::new_slot(),
+        Some(Arc::clone(&ledger) as Arc<dyn ccproxy::stream_body::StreamOutcomeSink>),
+    );
+    let mut out = Vec::new();
+    body.read_to_end(&mut out).expect("body reads");
+    let text = String::from_utf8_lossy(&out).into_owned();
+
+    assert!(text.contains("[empty-stream]"), "{text}");
+    assert!(!text.contains(r#""finish_reason":"stop""#), "{text}");
+
+    // The server's post-respond settle must not relabel the failure as ok.
+    ledger.settle_ok(None);
+    let rows = scoped.rows();
+    assert_eq!(rows.len(), 1, "one attempt, one row: {rows:?}");
+    assert_eq!(rows[0], ("error".into(), None, None));
+}

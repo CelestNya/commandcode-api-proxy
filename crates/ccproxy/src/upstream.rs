@@ -476,7 +476,8 @@ pub struct UpstreamStream {
     events_seen: bool,
     /// Whether the upstream sent the `[DONE]` terminator. An explicit "that is
     /// all" is a valid end even with no events, so it suppresses the
-    /// [`StreamFailure::NoContent`] verdict above.
+    /// [`StreamFailure::NoContent`] verdict above; a stream with no content is
+    /// still rejected by `SseBody` as [`StreamFailure::EmptyStream`].
     saw_done: bool,
     /// The response announced `text/html`. Set from the headers at
     /// construction, because a stream that is actually a web page never gets
@@ -639,11 +640,14 @@ impl UpstreamStream {
 
     /// Refuse to call a finished stream successful when nothing in it parsed.
     ///
-    /// The `[DONE]` sentinel is an explicit end-of-answer from the upstream, so
-    /// it counts as content even on its own; anything else has to have produced
-    /// at least one event. Without this, an HTML error page (whose header may
-    /// not say `text/html`, so [`Self::html`] cannot catch it) would reach the
-    /// client as `end_turn` with empty text and be billed as a success.
+    /// The `[DONE]` sentinel is an explicit end-of-stream marker, so it is
+    /// accepted here rather than classified as a garbage body; anything else
+    /// has to have produced at least one event. Without this, an HTML error
+    /// page (whose header may not say `text/html`, so [`Self::html`] cannot
+    /// catch it) would reach the client as `end_turn` with empty text and be
+    /// billed as a success. Whether a stream that carried no content is an
+    /// answer or an [`StreamFailure::EmptyStream`] is decided by `SseBody`,
+    /// which can see the encoder's content state.
     fn ensure_anything_parsed(&self) -> Result<(), StreamFailure> {
         if self.events_seen || self.saw_done {
             return Ok(());

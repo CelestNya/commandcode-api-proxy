@@ -51,6 +51,24 @@ impl NonStreamingCollector {
         Self { events }
     }
 
+    /// Whether the upstream opened the stream and then ended it without any
+    /// answer content and without a `finish` event.
+    ///
+    /// Mirrors the streaming path's empty-stream verdict: `start` alone (or a
+    /// bare `[DONE]`) is not an answer, and collapsing it here would fabricate
+    /// a successful empty response instead of a 502.
+    pub fn is_empty_stream(&self) -> bool {
+        !self.events.iter().any(|(kind, data)| match kind.as_str() {
+            "finish" | "error" => true,
+            "text-delta" | "reasoning-delta" => data
+                .get("text")
+                .and_then(Value::as_str)
+                .is_some_and(|text| !text.is_empty()),
+            "tool-call-delta" | "tool-call" => true,
+            _ => false,
+        })
+    }
+
     /// Collapse the collected events into the response `dialect` expects. `Err`
     /// means the generation failed; the caller maps that to a 502 envelope.
     pub fn response(

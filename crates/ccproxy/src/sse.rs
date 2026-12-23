@@ -102,6 +102,16 @@ pub enum StreamFailure {
     /// client a fabricated successful empty answer, which is far harder to
     /// diagnose than an error: the request would appear to have succeeded.
     NoContent,
+    /// The upstream opened the stream (or sent only its `[DONE]` terminator)
+    /// and then ended it without delivering any content and without a `finish`
+    /// event.
+    ///
+    /// Seen in production on oversized requests: the upstream sends `start`,
+    /// stays silent for ~30s, then closes cleanly. Synthesising a `stop` for
+    /// this fabricates a completed empty answer — clients report
+    /// `EMPTY_RESPONSE` and the ledger records `ok` with no usage — so it is a
+    /// failure like any other broken stream.
+    EmptyStream,
     /// The downstream client went away.
     ClientGone,
     /// Anything else; reported verbatim.
@@ -119,6 +129,7 @@ impl StreamFailure {
             Self::BadUpstreamData(_) => "[bad-upstream-data]",
             Self::UpstreamHtml => "[upstream-html]",
             Self::NoContent => "[no-content]",
+            Self::EmptyStream => "[empty-stream]",
             Self::ClientGone => "[client-gone]",
             Self::Other(_) => "[stream-error]",
         }
@@ -135,6 +146,9 @@ impl StreamFailure {
                  (a proxy or portal in front of CC is replying, not CC)"
                 .to_string(),
             Self::NoContent => "CC upstream closed without a single parseable event".to_string(),
+            Self::EmptyStream => {
+                "CC upstream ended the stream without delivering any content".to_string()
+            }
             Self::ClientGone => "client disconnected".to_string(),
         }
     }

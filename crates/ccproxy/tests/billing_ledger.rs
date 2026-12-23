@@ -36,6 +36,9 @@ enum Reply {
     },
     /// A 503, which the transport layer treats as retryable.
     Status(u16),
+    /// The production empty-stream shape: `start` and then EOF, with no
+    /// content and no `finish` event.
+    StartOnly,
 }
 
 impl MockUpstream {
@@ -97,6 +100,14 @@ fn write_reply(socket: &mut TcpStream, reply: &Reply) -> std::io::Result<()> {
             write!(
                 socket,
                 "HTTP/1.1 {code} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            )?;
+        }
+        Reply::StartOnly => {
+            let body = "data: {\"type\":\"start\",\"data\":{}}\n";
+            write!(
+                socket,
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\n\r\n{body}",
                 body.len()
             )?;
         }
@@ -287,6 +298,50 @@ fn a_successful_turn_records_one_row_with_real_numbers() {
     assert_eq!(row.1, "ok");
     assert_eq!(row.3, Some(1000), "the real prompt token count");
     assert_eq!(row.4, Some(42), "the real completion token count");
+}
+
+#[test]
+fn an_empty_stream_records_error_not_a_successful_turn() {
+    let _guard = lock();
+    let dir = fresh_dir("empty-stream");
+    let mock = MockUpstream::start(vec![Reply::StartOnly]);
+    let port = start_proxy(mock.port, &dir);
+
+    let (status, body) = request(
+        port,
+        "/v1/chat/completions",
+        &json!({
+            "model": "m",
+            "stream": true,
+            "messages": [{"role": "user", "content": "hi"}]
+        }),
+        true,
+    );
+    assert_eq!(status, 200, "the stream had already opened: {body}");
+    assert!(body.contains("[empty-stream]"), "{body}");
+    assert!(
+        !body.contains("\"finish_reason\":\"stop\""),
+        "an empty stream must not look like a normal stop: {body}"
+    );
+
+    let rows = rows_after_quiet(&dir);
+    assert!(!rows.is_empty(), "at least one row for the turn");
+    for row in &rows {
+        assert_ne!(
+            row.1, "ok",
+            "empty stream must never settle as ok: {rows:?}"
+        );
+        assert_eq!(
+            row.2.as_deref(),
+            Some("[empty-stream]"),
+            "the failure tag must survive to the ledger: {rows:?}"
+        );
+    }
+    assert_eq!(
+        rows.iter().filter(|r| r.1 == "error").count(),
+        1,
+        "the final attempt ends as the turn's error row: {rows:?}"
+    );
 }
 
 #[test]
